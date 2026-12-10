@@ -1296,7 +1296,9 @@
     if (!key) return [];
     const stored = await idbGet(LINKS_STORE, key);
     return Array.isArray(stored)
-      ? [...new Set(stored.filter(name => typeof name === 'string' && /\.md$/i.test(name)))]
+      ? [...new Set(stored.filter(name => {
+        try { documentPathParts(name); return true; } catch { return false; }
+      }))]
       : [];
   }
 
@@ -3684,7 +3686,7 @@
     if (hasUnsavedDraftToReplace() &&
         !window.confirm('La nota actual tiene cambios sin guardar. ¿Sustituirla por este archivo?')) return;
     let raw = await readMarkdownFile(filename);
-    if (previousKey !== activeChatKey || currentDir !== directoryId) return;
+    if (previousKey !== activeChatKey || currentDir !== directoryId || selectedLibraryFile?.name !== filename) return;
     if (canLinkCurrentSource() && !linkedFiles.includes(filename)) {
       await changeLibraryLink(true);
       if (previousKey !== activeChatKey || currentDir !== directoryId) return;
@@ -3695,8 +3697,8 @@
     const mode = isCornellBody(body) ? 'cornell' : 'freeform';
     const note = normalizeState({
       ...createEmptyState(),
-      manualFilename: documentBasename(filename),
-      filename: documentBasename(filename),
+      manualFilename: normalizeFilename(documentBasename(filename)),
+      filename: normalizeFilename(documentBasename(filename)),
       savedRelativePath: filename,
       savedDirectoryId: currentDir,
       sharedFilename: filename,
@@ -3711,7 +3713,7 @@
       savedNoteMode: mode,
       lastSavedAt: localIsoTimestamp()
     });
-    if (previousKey !== activeChatKey || currentDir !== directoryId) return;
+    if (previousKey !== activeChatKey || currentDir !== directoryId || selectedLibraryFile?.name !== filename) return;
     clearTimeout(draftSaveTimer);
     activeState = note;
     await persistActiveState();
@@ -3745,14 +3747,20 @@
       throw new Error(IS_UDEMY
         ? 'Abre un video Udemy válido antes de vincular notas.'
         : 'Primero abre un chat guardado con una URL /c/ válida.');
-    const allowed = await ensureWritePermission(directoryHandle);
-    if (!allowed) throw new Error('Se necesita permiso de escritura para actualizar los vínculos.');
-
     const name = selectedLibraryFile.name;
     const root = directoryHandle;
+    const allowed = await ensureWritePermission(root);
+    if (!allowed) throw new Error('Se necesita permiso de escritura para actualizar los vínculos.');
+    if (chatKey !== activeChatKey || dirId !== directoryId || root !== directoryHandle || selectedLibraryFile?.name !== name)
+      throw new Error('Cambió la conversación, carpeta o selección. Repite la acción.');
     let original;
     try {
-      original = await readMarkdownFile(name);
+      original = await existingMarkdownText(root,name);
+      if (original === null) {
+        const error = new Error('No se encontró el archivo.');
+        error.name = 'NotFoundError';
+        throw error;
+      }
     } catch (error) {
       if (!add && error?.name === 'NotFoundError') {
         const next = linkedFiles.filter(x => x !== name);
@@ -3765,8 +3773,8 @@
       }
       throw error;
     }
-    if (chatKey !== activeChatKey || dirId !== directoryId)
-      throw new Error('Cambió la conversación o carpeta. Repite la acción en el chat actual.');
+    if (chatKey !== activeChatKey || dirId !== directoryId || root !== directoryHandle || selectedLibraryFile?.name !== name)
+      throw new Error('Cambió la conversación, carpeta o selección. Repite la acción.');
 
     const updated = IS_UDEMY
       ? withLinkedUdemyUrl(original, sourceUrl, add)
@@ -4069,7 +4077,8 @@
     }
 
     if (activeState.lastSavedAt) {
-      setStatus('Guardado', 'success');
+      setStatus(activeState.savedRelativePath
+        ? 'Guardado en ' + activeState.savedRelativePath : 'Guardado', 'success');
       return;
     }
 
@@ -4129,8 +4138,8 @@
       const root = directoryHandle;
       const rootId = directoryId;
       const checkScope = () => {
-        if (activeState !== stateAtStart || activeChatKey !== chatAtStart || directoryHandle !== root || directoryId !== rootId)
-          throw new Error('Cambió el chat o la carpeta durante el guardado. Repite la operación.');
+        if (activeState !== stateAtStart || activeChatKey !== chatAtStart || directoryHandle !== root || directoryId !== rootId || currentFilename() !== targetFilename)
+          throw new Error('Cambió el chat, la carpeta o el nombre durante el guardado. Repite la operación.');
       };
       checkScope();
       const allowed = await ensureWritePermission(root);
@@ -4152,16 +4161,16 @@
         const state = activeState;
         if (state.sharedDirectoryId !== directoryId)
           throw new Error('La carpeta cambió. Vuelve a elegir el documento desde Biblioteca.');
-        if (targetFilename !== documentBasename(state.sharedFilename))
+        if (targetFilename !== normalizeFilename(documentBasename(state.sharedFilename)))
           throw new Error('El documento vinculado conserva su nombre. Usa Crear nuevo para otro archivo.');
         if (typeof state.sharedFileSnapshot !== 'string')
           throw new Error('No hay una versión base del documento. Vuelve a abrirlo desde Biblioteca.');
         const current = await readMarkdownFile(state.sharedFilename);
-        if (scopeKey !== activeChatKey || scopeDirectoryId !== directoryId || state !== activeState)
-          throw new Error('Cambió el chat durante el guardado. Repite la operación.');
+        checkScope();
         assertSharedFileRevision(current, state.sharedFileSnapshot);
 
-        let nextContent = updateSavedMarkdownBody(current, state.body);
+        const writtenBody = state.body;
+        let nextContent = updateSavedMarkdownBody(current, writtenBody);
         const sourceUrl = currentSourceUrl();
         if (scopeKey.startsWith('chat:') && sourceUrl)
           nextContent = withLinkedChatUrl(nextContent, sourceUrl, true);
@@ -4169,9 +4178,13 @@
           nextContent = withLinkedUdemyUrl(nextContent, sourceUrl, true);
         await rewriteMetadata(state.sharedFilename, current, nextContent, root);
         state.sharedFileSnapshot = nextContent;
-        state.savedBody = state.body;
+        state.savedBody = writtenBody;
+        state.savedRelativePath = state.sharedFilename;
+        state.savedDirectoryId = scopeDirectoryId;
         state.lastSavedAt = localIsoTimestamp();
+        if (scopeKey !== activeChatKey || scopeDirectoryId !== directoryId || state !== activeState) return;
         await persistActiveState();
+        if (scopeKey !== activeChatKey || scopeDirectoryId !== directoryId || state !== activeState) return;
         if (canLinkCurrentSource() && !linkedFiles.includes(state.sharedFilename)) {
           linkedFiles = [...linkedFiles, state.sharedFilename];
           try { await persistChatLinks(linkedFiles, scopeKey); }
