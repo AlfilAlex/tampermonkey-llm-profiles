@@ -47,7 +47,7 @@ Los requisitos del cambio están en
 - Mantiene ON/OFF y perfil seleccionado por conversación.
 
 
-### Markdown Notes v1.13.0 — ChatGPT y Udemy
+### Markdown Notes v1.14.0 — ChatGPT y Udemy
 
 **Edición estilo VS Code:** en **Libre**, activa **Editor avanzado (multicursor)**
 para usar selecciones independientes con **Ctrl/Cmd+D** (siguiente coincidencia),
@@ -71,6 +71,16 @@ borde inferior con altura ajustable; Flotante permite arrastrarlo con **Mover**
 y redimensionarlo desde la esquina inferior derecha. El modo y el tamaño
 quedan almacenados localmente en cada dominio. En pantallas angostas se usa
 temporalmente un diseño compacto; la preferencia de escritorio se conserva.
+
+**Carpeta por documento:** cada nota nueva se guarda como
+`<nombre>/<nombre>.md` dentro de la carpeta seleccionada. Por ejemplo,
+`Redes AWS/Redes AWS.md`. Los siguientes guardados actualizan el mismo
+archivo. Si guardas una nota no adoptada con otro nombre, se crea un nuevo
+destino sin borrar el anterior. La Biblioteca muestra las rutas relativas
+de archivos del directorio raíz y sus subcarpetas directas, de modo que
+dos archivos con el mismo nombre se distinguen. Los archivos anteriores
+y los documentos adoptados se conservan en su ubicación original:
+no hay migración automática.
 
 **Flujo de notas por conversación:** al abrir el panel puedes elegir **Crear nuevo** o **Elegir existente**. La segunda opción abre la Biblioteca; selecciona un archivo .md y pulsa **Usar como nota activa** para cargarlo en el editor Libre/Cornell. **Guardar cambios** actualiza ese mismo archivo, aunque lo estés usando desde otro chat.
 
