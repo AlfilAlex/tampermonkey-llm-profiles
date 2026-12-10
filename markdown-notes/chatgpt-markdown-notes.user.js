@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Markdown Notes
 // @namespace    https://chatgpt.com/
-// @version      1.13.0
+// @version      1.14.0
 // @description  Notas Markdown locales por conversación ChatGPT o video de Udemy, con Cornell y biblioteca.
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -703,6 +703,8 @@
       savedBody: '',
       manualFilename: null,
       filename: null,
+      savedRelativePath: null,
+      savedDirectoryId: null,
       filenameFallbackId: null,
       filenameFallbackAt: null,
       noteMode: 'freeform',
@@ -770,6 +772,8 @@
       filename: typeof value.filename === 'string' && value.filename.trim()
         ? value.filename
         : null,
+      savedRelativePath: typeof value.savedRelativePath === 'string' ? value.savedRelativePath : null,
+      savedDirectoryId: typeof value.savedDirectoryId === 'string' ? value.savedDirectoryId : null,
       filenameFallbackId: typeof value.filenameFallbackId === 'string' &&
         /^[a-f0-9]{8}$/i.test(value.filenameFallbackId.trim())
         ? value.filenameFallbackId.trim().toLowerCase()
@@ -1159,17 +1163,95 @@
     return true;
   }
 
-  async function writeMarkdownFile(dir, filename, content) {
-    // getFileHandle(..., { create: true }) abre el mismo archivo si existe.
-    // createWritable() escribe sobre ese archivo, por lo que Guardar funciona
-    // como "guardar cambios", no como "crear una copia".
-    const fileHandle = await dir.getFileHandle(filename, { create: true });
-    const writable = await fileHandle.createWritable();
+  // Paths are relative to the authorized root, never OS paths.
+  // Keep legacy root files readable and allow exactly one subdirectory level.
+  function documentPathParts(relativePath) {
+    if (typeof relativePath !== 'string') throw new Error('Ruta de documento inválida.');
+    const parts = relativePath.split('/');
+    if (parts.length < 1 || parts.length > 2 ||
+        parts.some(part => !part || part === '.' || part === '..' || /[\\\u0000-\u001f\u007f]/.test(part)) ||
+        !/\.md$/i.test(parts[parts.length - 1])) {
+      throw new Error('Ruta de documento inválida.');
+    }
+    return parts;
+  }
 
+  function documentBasename(relativePath) {
+    const parts = documentPathParts(relativePath);
+    return parts[parts.length - 1];
+  }
+
+  function newDocumentPath(filename) {
+    const normalized = normalizeFilename(filename);
+    if (!normalized) throw new Error('Escribe un nombre para el archivo.');
+    const stem = normalized.slice(0,-3);
+    // A normalized filename may start with dots, but cannot resolve to "." or "..".
+    const path = stem + '/' + normalized;
+    documentPathParts(path);
+    return path;
+  }
+
+  async function resolveMarkdownHandle(root, relativePath, create = false) {
+    if (!root) throw new Error('Primero selecciona una carpeta.');
+    const parts = documentPathParts(relativePath);
+    let parent = root;
+    if (parts.length === 2) {
+      parent = await root.getDirectoryHandle(parts[0], {create});
+    }
+    return parent.getFileHandle(parts[parts.length - 1], {create});
+  }
+
+  async function existingMarkdownText(root, relativePath) {
+    try {
+      const handle = await resolveMarkdownHandle(root,relativePath);
+      return (await handle.getFile()).text();
+    } catch (error) {
+      if (error?.name === 'NotFoundError') return null;
+      throw error;
+    }
+  }
+
+  async function chooseDocumentSavePath(root, rootId, state, filename) {
+    if (state.filename === filename) {
+      if (state.savedRelativePath && state.savedDirectoryId === rootId) {
+        if (documentBasename(state.savedRelativePath) !== filename)
+          throw new Error('La ruta guardada no coincide con el nombre de la nota.');
+        return {path:state.savedRelativePath,known:true};
+      }
+      // Upgrade path for older drafts: preserve existing root-level files.
+      if (!state.savedRelativePath && !state.savedDirectoryId &&
+          await existingMarkdownText(root,filename) !== null) {
+        return {path:filename,known:true};
+      }
+    }
+    return {path:newDocumentPath(filename),known:false};
+  }
+
+  async function* enumerateMarkdownDocuments(root) {
+    for await (const handle of root.values()) {
+      if (handle.kind === 'file' && /\.md$/i.test(handle.name)) {
+        try { documentPathParts(handle.name); } catch { continue; }
+        yield {path:handle.name,handle};
+      } else if (handle.kind === 'directory') {
+        for await (const child of handle.values()) {
+          if (child.kind !== 'file' || !/\.md$/i.test(child.name)) continue;
+          const path = handle.name + '/' + child.name;
+          try { documentPathParts(path); } catch { continue; }
+          yield {path,handle:child};
+        }
+      }
+    }
+  }
+
+  async function writeMarkdownFile(dir, relativePath, content) {
+    const fileHandle = await resolveMarkdownHandle(dir,relativePath,true);
+    const writable = await fileHandle.createWritable();
     try {
       await writable.write(content);
-    } finally {
       await writable.close();
+    } catch (error) {
+      try { await writable.abort(); } catch {}
+      throw error;
     }
   }
 
@@ -1214,7 +1296,9 @@
     if (!key) return [];
     const stored = await idbGet(LINKS_STORE, key);
     return Array.isArray(stored)
-      ? [...new Set(stored.filter(name => typeof name === 'string' && /\.md$/i.test(name)))]
+      ? [...new Set(stored.filter(name => {
+        try { documentPathParts(name); return true; } catch { return false; }
+      }))]
       : [];
   }
 
@@ -1327,13 +1411,13 @@
 
   async function readMarkdownFile(filename) {
     if (!directoryHandle) throw new Error('Primero selecciona una carpeta.');
-    const handle = await directoryHandle.getFileHandle(filename, { create: false });
+    const handle = await resolveMarkdownHandle(directoryHandle,filename);
     return (await handle.getFile()).text();
   }
 
-  async function rewriteMetadata(filename, oldText, updatedText) {
+  async function rewriteMetadata(filename, oldText, updatedText, root = directoryHandle) {
     if (oldText === updatedText) return;
-    const handle = await directoryHandle.getFileHandle(filename, { create: false });
+    const handle = await resolveMarkdownHandle(root,filename);
     const current = await (await handle.getFile()).text();
     if (current !== oldText) {
       throw new Error('El archivo cambió en disco. Actualiza la biblioteca y vuelve a intentarlo.');
@@ -3502,8 +3586,7 @@
     const available = [];
     const matched = [];
     const currentUrl = currentSourceUrl();
-    for await (const handle of directoryHandle.values()) {
-      if (handle.kind !== 'file' || !/\.md$/i.test(handle.name)) continue;
+    for await (const {path,handle} of enumerateMarkdownDocuments(directoryHandle)) {
       let originChatUrl = null;
       let originUdemyUrl = null;
       let linkedChatUrls = [];
@@ -3520,9 +3603,9 @@
       } catch (error) {
         console.warn('[Markdown Notes] No se pudo leer el archivo:', handle.name, error);
       }
-      available.push({ name: handle.name, originChatUrl, originUdemyUrl, linkedChatUrls, linkedUdemyUrls });
+      available.push({ name: path, originChatUrl, originUdemyUrl, linkedChatUrls, linkedUdemyUrls });
       if (currentUrl && (IS_UDEMY ? linkedUdemyUrls : linkedChatUrls).includes(currentUrl))
-        matched.push(handle.name);
+        matched.push(path);
     }
     if (initialChatKey !== activeChatKey || initialDirectoryId !== directoryId) return;
 
@@ -3603,7 +3686,7 @@
     if (hasUnsavedDraftToReplace() &&
         !window.confirm('La nota actual tiene cambios sin guardar. ¿Sustituirla por este archivo?')) return;
     let raw = await readMarkdownFile(filename);
-    if (previousKey !== activeChatKey || currentDir !== directoryId) return;
+    if (previousKey !== activeChatKey || currentDir !== directoryId || selectedLibraryFile?.name !== filename) return;
     if (canLinkCurrentSource() && !linkedFiles.includes(filename)) {
       await changeLibraryLink(true);
       if (previousKey !== activeChatKey || currentDir !== directoryId) return;
@@ -3614,8 +3697,10 @@
     const mode = isCornellBody(body) ? 'cornell' : 'freeform';
     const note = normalizeState({
       ...createEmptyState(),
-      manualFilename: filename,
-      filename,
+      manualFilename: normalizeFilename(documentBasename(filename)),
+      filename: normalizeFilename(documentBasename(filename)),
+      savedRelativePath: filename,
+      savedDirectoryId: currentDir,
       sharedFilename: filename,
       sharedDirectoryId: currentDir,
       sharedFileSnapshot: raw,
@@ -3628,7 +3713,7 @@
       savedNoteMode: mode,
       lastSavedAt: localIsoTimestamp()
     });
-    if (previousKey !== activeChatKey || currentDir !== directoryId) return;
+    if (previousKey !== activeChatKey || currentDir !== directoryId || selectedLibraryFile?.name !== filename) return;
     clearTimeout(draftSaveTimer);
     activeState = note;
     await persistActiveState();
@@ -3662,13 +3747,20 @@
       throw new Error(IS_UDEMY
         ? 'Abre un video Udemy válido antes de vincular notas.'
         : 'Primero abre un chat guardado con una URL /c/ válida.');
-    const allowed = await ensureWritePermission(directoryHandle);
-    if (!allowed) throw new Error('Se necesita permiso de escritura para actualizar los vínculos.');
-
     const name = selectedLibraryFile.name;
+    const root = directoryHandle;
+    const allowed = await ensureWritePermission(root);
+    if (!allowed) throw new Error('Se necesita permiso de escritura para actualizar los vínculos.');
+    if (chatKey !== activeChatKey || dirId !== directoryId || root !== directoryHandle || selectedLibraryFile?.name !== name)
+      throw new Error('Cambió la conversación, carpeta o selección. Repite la acción.');
     let original;
     try {
-      original = await readMarkdownFile(name);
+      original = await existingMarkdownText(root,name);
+      if (original === null) {
+        const error = new Error('No se encontró el archivo.');
+        error.name = 'NotFoundError';
+        throw error;
+      }
     } catch (error) {
       if (!add && error?.name === 'NotFoundError') {
         const next = linkedFiles.filter(x => x !== name);
@@ -3681,13 +3773,13 @@
       }
       throw error;
     }
-    if (chatKey !== activeChatKey || dirId !== directoryId)
-      throw new Error('Cambió la conversación o carpeta. Repite la acción en el chat actual.');
+    if (chatKey !== activeChatKey || dirId !== directoryId || root !== directoryHandle || selectedLibraryFile?.name !== name)
+      throw new Error('Cambió la conversación, carpeta o selección. Repite la acción.');
 
     const updated = IS_UDEMY
       ? withLinkedUdemyUrl(original, sourceUrl, add)
       : withLinkedChatUrl(original, sourceUrl, add);
-    await rewriteMetadata(name, original, updated);
+    await rewriteMetadata(name, original, updated, root);
     const next = add
       ? [...new Set([...linkedFiles, name])]
       : linkedFiles.filter(x => x !== name);
@@ -3985,7 +4077,8 @@
     }
 
     if (activeState.lastSavedAt) {
-      setStatus('Guardado', 'success');
+      setStatus(activeState.savedRelativePath
+        ? 'Guardado en ' + activeState.savedRelativePath : 'Guardado', 'success');
       return;
     }
 
@@ -4028,6 +4121,8 @@
     }
 
     activeState.manualFilename = targetFilename;
+    const stateAtStart = activeState;
+    const chatAtStart = activeChatKey;
 
     saving = true;
     renderHeader();
@@ -4040,7 +4135,15 @@
         await chooseDirectory();
       }
 
-      const allowed = await ensureWritePermission(directoryHandle);
+      const root = directoryHandle;
+      const rootId = directoryId;
+      const checkScope = () => {
+        if (activeState !== stateAtStart || activeChatKey !== chatAtStart || directoryHandle !== root || directoryId !== rootId || currentFilename() !== targetFilename)
+          throw new Error('Cambió el chat, la carpeta o el nombre durante el guardado. Repite la operación.');
+      };
+      checkScope();
+      const allowed = await ensureWritePermission(root);
+      checkScope();
 
       if (!allowed) {
         throw new Error(
@@ -4058,28 +4161,32 @@
         const state = activeState;
         if (state.sharedDirectoryId !== directoryId)
           throw new Error('La carpeta cambió. Vuelve a elegir el documento desde Biblioteca.');
-        if (targetFilename !== state.sharedFilename)
+        if (targetFilename !== normalizeFilename(documentBasename(state.sharedFilename)))
           throw new Error('El documento vinculado conserva su nombre. Usa Crear nuevo para otro archivo.');
         if (typeof state.sharedFileSnapshot !== 'string')
           throw new Error('No hay una versión base del documento. Vuelve a abrirlo desde Biblioteca.');
-        const current = await readMarkdownFile(targetFilename);
-        if (scopeKey !== activeChatKey || scopeDirectoryId !== directoryId || state !== activeState)
-          throw new Error('Cambió el chat durante el guardado. Repite la operación.');
+        const current = await readMarkdownFile(state.sharedFilename);
+        checkScope();
         assertSharedFileRevision(current, state.sharedFileSnapshot);
 
-        let nextContent = updateSavedMarkdownBody(current, state.body);
+        const writtenBody = state.body;
+        let nextContent = updateSavedMarkdownBody(current, writtenBody);
         const sourceUrl = currentSourceUrl();
         if (scopeKey.startsWith('chat:') && sourceUrl)
           nextContent = withLinkedChatUrl(nextContent, sourceUrl, true);
         else if (IS_UDEMY && sourceUrl)
           nextContent = withLinkedUdemyUrl(nextContent, sourceUrl, true);
-        await rewriteMetadata(targetFilename, current, nextContent);
+        await rewriteMetadata(state.sharedFilename, current, nextContent, root);
         state.sharedFileSnapshot = nextContent;
-        state.savedBody = state.body;
+        state.savedBody = writtenBody;
+        state.savedRelativePath = state.sharedFilename;
+        state.savedDirectoryId = scopeDirectoryId;
         state.lastSavedAt = localIsoTimestamp();
+        if (scopeKey !== activeChatKey || scopeDirectoryId !== directoryId || state !== activeState) return;
         await persistActiveState();
-        if (canLinkCurrentSource() && !linkedFiles.includes(targetFilename)) {
-          linkedFiles = [...linkedFiles, targetFilename];
+        if (scopeKey !== activeChatKey || scopeDirectoryId !== directoryId || state !== activeState) return;
+        if (canLinkCurrentSource() && !linkedFiles.includes(state.sharedFilename)) {
+          linkedFiles = [...linkedFiles, state.sharedFilename];
           try { await persistChatLinks(linkedFiles, scopeKey); }
           catch (error) { console.warn('[Markdown Notes] Índice de vínculos:', error); }
         }
@@ -4088,11 +4195,10 @@
         return;
       }
 
-      let existingText = null;
-      try { existingText = await readMarkdownFile(targetFilename); }
-      catch (error) { if (error?.name !== 'NotFoundError') throw error; }
-      if (existingText !== null &&
-          (!activeState.filename || activeState.filename !== targetFilename)) {
+      const destination = await chooseDocumentSavePath(root, rootId, stateAtStart, targetFilename);
+      const existingText = await existingMarkdownText(root,destination.path);
+      checkScope();
+      if (existingText !== null && !destination.known) {
         throw new Error('Ya existe un documento con ese nombre. Elige otro nombre o ábrelo desde Elegir existente.');
       }
       const previous = parseMarkdownMetadata(existingText);
@@ -4107,23 +4213,26 @@
       else if (!activeState.originChatUrl && activeState.originChatId)
         activeState.originChatUrl = 'https://chatgpt.com/c/' + activeState.originChatId;
       renderHeader();
-      setStatus(`Guardando cambios en ${targetFilename}…`);
+      setStatus(`Guardando cambios en ${destination.path}…`);
 
-      await writeMarkdownFile(
-        directoryHandle,
-        targetFilename,
-        buildMarkdown(previous.linkedChatUrls, previous.linkedUdemyUrls)
-      );
+      const writtenBody = stateAtStart.body;
+      const content = buildMarkdown(previous.linkedChatUrls, previous.linkedUdemyUrls);
+      await writeMarkdownFile(root,destination.path,content);
 
       // Sólo después de una escritura exitosa registramos el nombre del archivo
       // y el cuerpo canónico que realmente se escribió.
-      activeState.filename = targetFilename;
-      activeState.savedBody = activeState.body;
-      activeState.lastSavedAt = localIsoTimestamp();
-
-      await persistActiveState();
-
-      setStatus('Guardado', 'success');
+      stateAtStart.filename = targetFilename;
+      stateAtStart.savedRelativePath = destination.path;
+      stateAtStart.savedDirectoryId = rootId;
+      stateAtStart.savedBody = writtenBody;
+      stateAtStart.lastSavedAt = localIsoTimestamp();
+      if (activeState === stateAtStart && activeChatKey === chatAtStart) {
+        await persistActiveState();
+        setStatus('Guardado en ' + destination.path, 'success');
+      } else {
+        // Do not replace a newer draft if the user navigated while saving.
+        console.warn('[Markdown Notes] Archivo guardado tras cambiar de contexto:', destination.path);
+      }
     } catch (error) {
       if (error?.name === 'AbortError') {
         updateStatus();
@@ -4308,7 +4417,7 @@
       setPanelWidth(currentWidth, false);
       applyPanelLayout();
     });
-    console.info('[Markdown Notes] v1.13.0 cargado', IS_UDEMY ? '(Udemy)' : '(ChatGPT)');
+    console.info('[Markdown Notes] v1.14.0 cargado', IS_UDEMY ? '(Udemy)' : '(ChatGPT)');
   }
 
   bootstrap().catch(error => {
